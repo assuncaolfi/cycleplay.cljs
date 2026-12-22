@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cycleplay.cljs · Live editor</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/lib/codemirror.css">
+<style>
+body{background:#101719;color:#edf6ee;max-width:760px;margin:3vh auto;padding:0 5%;font:16px system-ui}
+header,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{letter-spacing:-1px;margin-right:auto}
+button{font:bold 15px system-ui;border:none;padding:10px 20px;border-radius:8px;cursor:pointer;background:#abefbf;color:#102118}
+#stop{background:#ffbbb0}
+button:disabled{opacity:.5}
+textarea{box-sizing:border-box;width:100%;padding:5%;background:#192426;color:#cef7d7;border:1px solid #385052;border-radius:12px;font:clamp(14px,2.4vw,16px)/1.45 monospace;tab-size:2;resize:vertical}
+.CodeMirror{height:auto;min-height:18em;background:#192426;color:#cef7d7;border:1px solid #385052;border-radius:12px;font:clamp(14px,2.4vw,16px)/1.45 monospace}
+.CodeMirror-lines{padding:1em 0}
+.CodeMirror pre.CodeMirror-line,.CodeMirror pre.CodeMirror-line-like{padding:0 4%}
+.CodeMirror-cursor{border-left:2px solid #edf6ee}
+.CodeMirror .CodeMirror-selected,.CodeMirror-focused .CodeMirror-selected{background:#385052}
+.cm-s-cycle .cm-bracket{color:#9baeb6}
+.cm-s-cycle .cm-builtin,.cm-s-cycle .cm-keyword{color:#c6acff}
+.cm-s-cycle .cm-number,.cm-s-cycle .cm-atom{color:#ffc489}
+.cm-s-cycle .cm-string{color:#ffb5b2}
+.cm-s-cycle .cm-comment{color:#91a6a6;font-style:italic}
+.cm-s-cycle .cm-variable-2{color:#80d8ff}
+footer{color:#b7c7c9;font-size:14px}
+footer{margin:16px 0;justify-content:space-between}
+output{color:#abefbf;overflow-wrap:anywhere;white-space:pre-wrap}
+</style>
+<header><h1>cycleplay.cljs</h1><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button></header>
+<textarea id="score" aria-label="ClojureScript score" rows="17" spellcheck="false" autocapitalize="off" autocomplete="off">(bpm! 160)
+
+(play!
+  (drums [kick _ _ kick] [_ kick _] _
+         (alt [kick _ kick] [_ kick]))
+  (drums _ [_ clap] snare [_ (alt _ clap)])
+  (drums [hat _ hat] (* 2 hat) _ (* 3 hat))
+
+  (synthBass1 (alt c2 ab1 eb2 bb1)
+              [_ g1] _ [bb1 _ c2])
+  (pad2 (alt #{c3 eb3 g3 bb3}
+             #{ab2 c3 eb3 g3}
+             #{eb3 g3 bb3}
+             #{bb2 d3 f3 c4}))
+
+  (marimba _ [g5 _ g5] [eb5 _] (alt _ [c5 c5]))
+  (vibraphone bb5 _ _ _ [g5 eb5] _ _))</textarea>
+<footer><output id="message">Loading…</output><span>Ctrl / ⌘ + Enter to run · Esc to stop</span></footer>
+<script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/lib/codemirror.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.16/mode/clojure/clojure.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/scittle@0.8.32/dist/scittle.js"></script>
+<script src="https://vlazzarini.github.io/litePlay.js/litePlay.constants.js"></script>
+<!-- Inline for file:// use. Browser version of cycleplay.cljc. -->
+<script id="dsl" type="text/plain">
+(defmacro play! [& lines]
+     (when-not (and (seq lines)
+                    (every? #(and (list? %) (symbol? (first %)) (next %)) lines))
+       (throw (js/Error. "Expected (play! (instrument step ... ) ...)")))
+     (list 'queue! (list 'quote lines)))
+(defonce ^:private transport
+  (atom {:bpm 120 :timer nil :lines nil}))
+
+(defn bpm! [tempo]
+  (when-not (and (number? tempo) (js/isFinite tempo) (pos? tempo))
+    (throw (js/Error. "Expected a positive tempo")))
+  (swap! transport assoc :bpm tempo)
+  tempo)
+
+(defn stop! []
+  (js/clearTimeout (:timer @transport))
+  (swap! transport assoc :timer nil :lines nil)
+  (.stop js/liteEngine))
+
+(defn- pitch [step]
+  (or (when (and (integer? step) (<= 0 step 127)) step)
+      ('{kick 35 snare 40 hat 42 clap 39} step)
+      (when-let [[_ note accidental octave]
+                 (re-matches #"([a-g])([sb]?)([0-9])" (str step))]
+        (let [n (+ (* 12 (inc (js/parseInt octave 10)))
+                   ({"c" 0 "d" 2 "e" 4 "f" 5 "g" 7 "a" 9 "b" 11} note)
+                   ({"s" 1 "b" -1 "" 0} accidental))]
+          (when (<= 0 n 127) n)))
+      (throw (js/Error. (str "Unknown step " step)))))
+
+;; Compile each step to a function of the bar number, offset and length.
+(defn- pattern [step]
+  (cond
+    (= '_ step) (constantly [])
+    (and (coll? step) (empty? step))
+    (throw (js/Error. "Empty pattern"))
+
+    (vector? step)
+    (let [parts (mapv pattern step)]
+      (fn [bar start length]
+        (let [width (/ length (count parts))]
+          (mapcat (fn [i] ((parts i) bar (+ start (* i width)) width))
+                  (range (count parts))))))
+
+    (set? step)
+    (let [voices (mapv pattern step)]
+      (fn [bar start length]
+        (mapcat #(% bar start length) voices)))
+
+    (and (seq? step) (= 'alt (first step)) (next step))
+    (let [choices (mapv pattern (rest step))]
+      (fn [bar start length]
+        ((choices (mod bar (count choices))) bar start length)))
+
+    (and (seq? step) (= '* (first step)) (= 3 (count step))
+         (pos-int? (second step)))
+    (pattern (vec (repeat (second step) (last step))))
+
+    :else
+    (let [note (pitch step)]
+      (fn [_ start length] [[note 0.5 start length]]))))
+
+(defn- line [[instrument & steps]]
+  (let [voice (aget js/liteEngine (name instrument))
+        events (pattern (vec steps))]
+    (when-not voice
+      (throw (js/Error. (str "Unknown instrument " instrument))))
+    (fn [bar length]
+      (map #(to-array (conj % voice)) (events bar 0 length)))))
+
+(defn- tick! [bar deadline]
+  (let [{:keys [lines bpm]} @transport
+        length (/ 240 bpm)
+        end (+ deadline (* 1000 length))
+        events (mapcat #(% bar length) lines)]
+    (when (seq events)
+      (.apply (.-play js/liteEngine) js/liteEngine (to-array events)))
+    (swap! transport assoc :timer
+           (js/setTimeout #(tick! (inc bar) end)
+                          (max 0 (- end (.now js/performance)))))))
+
+(defn ^:no-doc queue! [score]
+  (let [lines (mapv line score)]
+    (swap! transport assoc :lines lines)
+    (when (nil? (:timer @transport))
+      (tick! 0 (.now js/performance))))
+  nil)
+</script>
+<script>
+const editor = document.querySelector('#score')
+const code = window.CodeMirror?.fromTextArea(editor, {
+  mode: 'clojure', theme: 'cycle', lineWrapping: true,
+  screenReaderLabel: 'ClojureScript score', tabSize: 2
+})
+if (code) {
+  code.addOverlay({
+    token(stream) {
+      if (stream.match(/^(?:play!|stop!|bpm!|alt|\*)(?=[\s)]|$)/)) return 'builtin'
+      const prefix = stream.string.slice(0, stream.pos)
+      if (/^\s*\(\s*(?:play!\s+\(\s*)?$/.test(prefix) &&
+          stream.match(/^[^\s()[\]{}";,]+/)) return 'variable-2'
+      stream.next()
+      return null
+    }
+  })
+}
+const runButton = document.querySelector('#run')
+const stopButton = document.querySelector('#stop')
+const report = text => { document.querySelector('#message').textContent = text }
+const evaluate = source => scittle.core.eval_string(source)
+
+function execute(source) {
+  try {
+    const value = evaluate(source)
+    report(value == null ? 'OK' : String(value))
+  } catch (error) {
+    report(error.message || String(error))
+  }
+}
+
+runButton.onclick = () => {
+  const source = code
+    ? code.getSelection() || code.getValue()
+    : editor.value.slice(editor.selectionStart, editor.selectionEnd) || editor.value
+  if (window.liteEngine) return execute(source)
+  runButton.disabled = true
+  report('Starting audio…')
+  try {
+    lpRun(() => {
+      window.liteEngine = lp
+      runButton.disabled = stopButton.disabled = false
+      execute(source)
+    })
+  } catch (error) {
+    runButton.disabled = false
+    report(error.message)
+  }
+}
+stopButton.onclick = () => execute('(stop!)')
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') stopButton.click()
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault()
+    runButton.click()
+  }
+})
+try {
+  if (!window.scittle || typeof lpRun !== 'function') throw Error('Could not load Scittle or litePlay. Check your connection and reload.')
+  evaluate(document.querySelector('#dsl').textContent)
+  runButton.disabled = false
+  report('Ready')
+} catch (error) {
+  report(error.message)
+}
+</script>
+</html>

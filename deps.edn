@@ -1,0 +1,3 @@
+{:paths ["."]
+ :deps {org.clojure/clojurescript {:mvn/version "1.12.145"}}
+ :aliases {:repl {:main-opts ["-m" "cljs.main" "-re" "browser" "-i" "repl.cljs" "-r"]}}}
